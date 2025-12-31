@@ -1,3 +1,23 @@
+"""
+local_web.py
+
+This module plays TWO roles:
+
+1) HTTP Server (user-facing):
+   - Serves HTML UI
+   - Accepts browser requests (/api/submit, /api/job)
+   - Manages long-running jobs using polling (NOT blocking HTTP)
+
+2) TCP RPC Client (system-facing):
+   - Communicates with rpc_server.py via raw TCP sockets
+   - Uses a custom length-prefixed protocol
+   - Delegates heavy LLM inference to a separate process
+
+Design goals:
+- Practice low-level socket programming (TCP framing, recvall, timeout)
+- Decouple HTTP lifecycle from long-running computation
+- Support Cloudflare Tunnel without exposing internal TCP ports
+"""
 from __future__ import annotations
 
 import json
@@ -14,7 +34,17 @@ from typing import Any, Literal
 Mode = Literal["general", "love", "career", "money"]
 ALLOWED_MODES: set[str] = {"general", "love", "career", "money"}
 
-# ========= RPC config (laptop -> ssh tunnel -> server rpc_server.py) =========
+# ========= RPC config =========
+# This RPC channel is INTERNAL ONLY.
+# It is NOT exposed to the public Internet.
+#
+# Browser  --> HTTP (local_web.py)
+# local_web.py --> TCP RPC --> rpc_server.py
+#
+# Cloudflare Tunnel terminates at HTTP layer only.
+# The raw TCP socket remains local for safety and simplicity.
+RPC_HOST = "127.0.0.1"
+RPC_PORT = 5555
 RPC_HOST = "127.0.0.1"
 RPC_PORT = 5555  # 如果你用 ssh -L 改成別的 port，這裡同步改
 
@@ -218,7 +248,17 @@ INDEX_HTML = """<!doctype html>
 </html>
 """
 
-
+# JOBS acts as an in-memory job table.
+#
+# Why this design:
+# - HTTP requests should return quickly.
+# - LLM inference may take minutes.
+# - Browser polls job status asynchronously.
+#
+# This avoids:
+# - Browser timeout
+# - Reverse proxy timeout
+# - Blocking HTTP worker threads
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
 
@@ -259,22 +299,36 @@ def _recvall(conn: socket.socket, n: int) -> bytes:
     while len(buf) < n:
         chunk = conn.recv(n - len(buf))
         if not chunk:
+            # Peer closed connection unexpectedly
             raise ConnectionError("socket closed")
         buf += chunk
     return buf
 
 
-def rpc_call_tarot(payload: dict[str, Any], host: str = RPC_HOST, port: int = RPC_PORT, timeout: float = 600.0) -> dict[str, Any]:
+def rpc_call_tarot(
+    payload: dict[str, Any],
+    host: str = RPC_HOST,
+    port: int = RPC_PORT,
+    timeout: float = 600.0,  # allow long-running inference
+) -> dict[str, Any]:
+    # Serialize request
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    # Prefix with message length (network byte order)
     header = struct.pack("!I", len(data))
 
+    # create_connection handles DNS + connect + timeout
     with socket.create_connection((host, port), timeout=timeout) as conn:
+        # sendall guarantees the entire buffer is transmitted
         conn.sendall(header + data)
 
+        # Read response using the SAME framing protocol
         raw_len = _recvall(conn, 4)
         (msg_len,) = struct.unpack("!I", raw_len)
+
         raw = _recvall(conn, msg_len)
         return json.loads(raw.decode("utf-8"))
+
 
 
 # ========= job logic =========
@@ -314,6 +368,18 @@ def _cleanup_jobs(now: float, ttl_seconds: float = 3600.0) -> None:
 
 
 def run_tarot_job(job_id: str) -> None:
+    """
+    Background worker for a single tarot job.
+
+    Executed in a daemon thread:
+    - Calls TCP RPC (blocking)
+    - Updates job state for HTTP polling
+
+    This design separates:
+    - user interaction (HTTP)
+    - heavy computation (RPC + model inference)
+    """
+
     with JOBS_LOCK:
         job = JOBS.get(job_id)
         if not job:
@@ -323,10 +389,11 @@ def run_tarot_job(job_id: str) -> None:
         job["started_at"] = time.time()
 
     try:
-        # ⭐ 改成打 RPC（LLM 在 server）
+        # ⭐ Actual socket programming happens here
         result = rpc_call_tarot(payload)
 
     except Exception as e:
+        # Any socket / timeout / server error is captured
         result = {"ok": False, "error": f"rpc failed: {type(e).__name__}: {e}"}
 
     with JOBS_LOCK:
@@ -338,9 +405,22 @@ def run_tarot_job(job_id: str) -> None:
         job2["finished_at"] = time.time()
 
 
+
 # ========= http handler =========
 
 class Handler(BaseHTTPRequestHandler):
+    """
+    HTTP interface for browser clients.
+
+    Responsibilities:
+    - Serve static HTML UI
+    - Accept job submission
+    - Provide job status polling API
+
+    NOT responsible for:
+    - Model inference
+    - Heavy computation
+    """
     def do_GET(self) -> None:
         if self.path == "/favicon.ico":
             self.send_response(204)
@@ -451,18 +531,22 @@ def get_local_ip() -> str:
 
 
 def main() -> None:
-    host = "0.0.0.0"
+    # Bind to localhost ONLY.
+    #
+    # Reason:
+    # - Public access is handled by Cloudflare Tunnel.
+    # - Prevents accidental exposure of HTTP service on LAN/WAN.
+    host = "127.0.0.1"   # 只允許本機（cloudflared 也在本機）
     port = 8080
     server = ThreadingHTTPServer((host, port), Handler)
 
-    local_ip = get_local_ip()
-
     print("Web server running:")
     print(f"  本機：http://127.0.0.1:{port}/")
-    print(f"  區網：http://{local_ip}:{port}/  （手機用這個）")
-    print(f"RPC target: {RPC_HOST}:{RPC_PORT} (via SSH tunnel)")
+    print("  公網：https://tarot.kalenchen9099.uk  （Cloudflare Tunnel）")
+    print(f"RPC target: {RPC_HOST}:{RPC_PORT} (local TCP)")
 
     server.serve_forever()
+
 
 
 if __name__ == "__main__":

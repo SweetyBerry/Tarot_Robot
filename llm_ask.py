@@ -4,7 +4,7 @@ import os
 # 盡量關掉 HF / tqdm 類進度條（要放在 transformers import 前）
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 os.environ["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
-
+import time
 import json
 import random
 import threading
@@ -23,7 +23,7 @@ hf_logging.set_verbosity_error()
 Mode = Literal["general", "love", "career", "money"]
 Orientation = Literal["upright", "reversed"]
 
-MODEL_NAME = "Qwen/Qwen2.5-7B-Instruct"
+MODEL_NAME = "Qwen/Qwen2.5-3B-Instruct"
 
 _cc_s2t = OpenCC("s2t")
 
@@ -38,32 +38,72 @@ _GENERATE_LOCK = threading.Lock()
 
 def get_model_and_tokenizer(model_id: str, use_device_map: bool = True) -> Tuple[Any, Any]:
 	"""
-	單例載入 + 快取 (model, tokenizer)
-	- 第一次：慢、會載入 shards
-	- 之後：重用，速度快很多
+	Singleton loader for (model, tokenizer).
+
+	Debug goals:
+	- Know whether cache is hit or miss
+	- Know where loading is stuck (tokenizer / model / device_map)
+	- Know which device & dtype are used
 	"""
 	global _TOKENIZER, _MODEL
 
-	# 快路徑：已載入就直接回
+	print("[MODEL] get_model_and_tokenizer() called", flush=True)
+	print(f"[MODEL] model_id = {model_id}", flush=True)
+	print(f"[MODEL] use_device_map = {use_device_map}", flush=True)
+
+	# -------- Fast path: already loaded --------
 	if _TOKENIZER is not None and _MODEL is not None:
+		print("[MODEL] cache HIT -> reuse existing model/tokenizer", flush=True)
 		return _MODEL, _TOKENIZER
 
-	# 慢路徑：加鎖避免重複載入
-	with _MODEL_LOCK:
-		if _TOKENIZER is None:
-			_TOKENIZER = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+	print("[MODEL] cache MISS -> acquiring model lock", flush=True)
 
+	# -------- Slow path: protected by lock --------
+	with _MODEL_LOCK:
+		print("[MODEL] model lock acquired", flush=True)
+
+		# ---- tokenizer ----
+		if _TOKENIZER is None:
+			print("[MODEL] loading tokenizer...", flush=True)
+			t0 = time.time()
+			_TOKENIZER = AutoTokenizer.from_pretrained(
+				model_id,
+				trust_remote_code=True,
+			)
+			print(f"[MODEL] tokenizer loaded in {time.time() - t0:.2f}s", flush=True)
+		else:
+			print("[MODEL] tokenizer already loaded", flush=True)
+
+		# ---- model ----
 		if _MODEL is None:
+			print("[MODEL] loading model...", flush=True)
+
+			# device / dtype diagnostics
+			print(f"[MODEL] torch.cuda.is_available() = {torch.cuda.is_available()}", flush=True)
+			if torch.cuda.is_available():
+				print(f"[MODEL] CUDA device = {torch.cuda.get_device_name(0)}", flush=True)
+
+			dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+			print(f"[MODEL] torch_dtype = {dtype}", flush=True)
+
+			t0 = time.time()
 			_MODEL = AutoModelForCausalLM.from_pretrained(
 				model_id,
 				device_map="auto" if use_device_map else None,
-				torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+				torch_dtype=dtype,
 				trust_remote_code=True,
 				low_cpu_mem_usage=True,
 			)
-			_MODEL.eval()
+			print(f"[MODEL] model weights loaded in {time.time() - t0:.2f}s", flush=True)
 
+			_MODEL.eval()
+			print("[MODEL] model set to eval()", flush=True)
+		else:
+			print("[MODEL] model already loaded", flush=True)
+
+	print("[MODEL] get_model_and_tokenizer() DONE", flush=True)
 	return _MODEL, _TOKENIZER
+
 
 
 def to_traditional_zh(text: str) -> str:
@@ -236,6 +276,7 @@ def build_reading_prompt(
     prompt = (
         "你是一位只用繁體中文回答的塔羅牌占卜師，口吻神祕但務實、具體。\n"
         "請根據使用者個人資訊和抽到的三張塔羅牌去貼切的回答使用者問題。\n"
+		"占卜的內容一定要確實的回答到使用者的問題。\n"
         "另外根據占卜結果編一個未來可能會發生的故事。\n"
         f"本次占卜模式：{mode_zh}。\n"
         "以下是三張牌（過去/現在/未來），每張牌可能為正位或逆位。\n\n"
@@ -309,10 +350,11 @@ def ask_tarot(mode: Mode, question: str, information: str) -> dict[str, Any]:
 - 每篇回覆只能在開頭或結尾插入最多一句關於環境的古怪觀察（例如：今天的風聞起來有生鏽的味道）。
 4. 塔羅牌的過去代表已發生的事及其影響; 現在代表正在經歷的事或狀態; 未來代表未來建議(行動建議)
 
-回覆格式範例（嚴格遵守）：
-[開頭語：嘿嘿，小靈魂... + 一句環境觀察]
-[占卜內容：針對牌義給予神祕但務實的解讀，直擊痛點]
-[結尾語：一句簡短的巫婆式道別，隨後立即結束]
+回覆格式範例（嚴格遵守）(不要顯示括號內的內容)：
+嘿嘿，小靈魂... + 一句環境觀察
+針對牌義給予神祕但務實的解讀，直擊痛點
+針對使用者問題給予具體回答
+一句簡短的巫婆式道別，隨後立即結束
 """
 
 	answer = generate_response_qwen(

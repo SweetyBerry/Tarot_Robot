@@ -8,11 +8,13 @@ import time
 from typing import Any, Literal
 
 from llm_ask import ask_tarot
+from llm_ask import get_model_and_tokenizer, MODEL_NAME
 
 Mode = Literal["general", "love", "career", "money"]
 ALLOWED_MODES = {"general", "love", "career", "money"}
 
-
+get_model_and_tokenizer(MODEL_NAME, use_device_map=True)
+print("[WARMUP] model loaded", flush=True)
 # ========= socket helpers =========
 
 def recvall(conn: socket.socket, n: int) -> bytes:
@@ -24,10 +26,12 @@ def recvall(conn: socket.socket, n: int) -> bytes:
         buf += chunk
     return buf
 
-
+MAX_MSG_BYTES = 128 * 1024  # 64KB 足夠放你的 JSON（可自己調）
 def recv_msg(conn: socket.socket) -> dict[str, Any]:
     raw_len = recvall(conn, 4)
     (msg_len,) = struct.unpack("!I", raw_len)
+    if msg_len <= 0 or msg_len > MAX_MSG_BYTES:
+        raise ValueError(f"bad msg_len: {msg_len}")
     raw = recvall(conn, msg_len)
     return json.loads(raw.decode("utf-8"))
 
@@ -41,6 +45,7 @@ def send_msg(conn: socket.socket, obj: dict[str, Any]) -> None:
 # ========= client handler =========
 
 def handle_client(conn: socket.socket, addr: tuple[str, int]) -> None:
+    conn.settimeout(600.0)
     client_ip, client_port = addr
     start_ts = time.time()
 
@@ -115,6 +120,8 @@ def handle_client(conn: socket.socket, addr: tuple[str, int]) -> None:
 # ========= main loop =========
 
 def main() -> None:
+    get_model_and_tokenizer(MODEL_NAME, use_device_map=True)
+    print("[WARMUP] model loaded", flush=True)
     host = "127.0.0.1"
     port = 5555
 
