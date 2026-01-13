@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>塔羅牌運勢占卜</title>
+    <style>
+        body { font-family: sans-serif; max-width: 860px; margin: 24px auto; padding: 0 12px; line-height: 1.6; }
+        label { font-weight: 600; display: block; margin-top: 12px; }
+        select, input, textarea, button { font-size: 16px; padding: 10px; width: 100%; box-sizing: border-box; }
+        textarea { min-height: 92px; resize: vertical; }
+        button { margin-top: 14px; }
+
+        .small { color: #666; font-size: 13px; margin-top: 4px; }
+        hr { margin: 18px 0; }
+
+        .result { margin-top: 16px; }
+        .grid { display: grid; grid-template-columns: 1fr; gap: 14px; }
+        @media (min-width: 720px) {
+            .grid { grid-template-columns: 1fr 1fr; }
+        }
+        .cardbox { border: 1px solid #ddd; border-radius: 10px; padding: 12px; background: #fff; }
+        .role { font-weight: 700; margin-bottom: 8px; }
+        .excerpt { background: #f6f6f6; padding: 10px; border-radius: 8px; white-space: pre-wrap; overflow: auto; }
+        .imgwrap { margin-top: 10px; display: flex; justify-content: center; }
+        img.cardface { max-width: 100%; height: auto; border-radius: 10px; border: 1px solid #eee; }
+        img.reversed { transform: rotate(180deg); }
+
+        .answer { margin-top: 14px; border: 1px solid #ddd; border-radius: 10px; padding: 12px; background: #fff; }
+        .answer pre { margin: 0; white-space: pre-wrap; }
+    </style>
+</head>
+<body>
+    <h2>塔羅牌運勢占卜</h2>
+
+    <form id="form">
+        <label>想占卜的問題主題</label>
+        <select name="mode" required>
+            <option value="general">一般（general）</option>
+            <option value="love">愛情（love）</option>
+            <option value="career">事業（career）</option>
+            <option value="money">金錢（money）</option>
+        </select>
+
+        <label>想問的問題</label>
+        <textarea name="question" placeholder="例如：我接下來三個月的感情走向？" required></textarea>
+
+        <label>提問者個人資訊</label>
+        <textarea name="information" placeholder="例如：碩二，電機系，24歲…"></textarea>
+
+        <button type="submit">送出占卜</button>
+    </form>
+
+    <p id="status"></p>
+    <div id="out" class="result"></div>
+
+    <script>
+        const statusEl = document.getElementById("status");
+        const outEl = document.getElementById("out");
+        const form = document.getElementById("form");
+
+        function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+        function safeGet(obj, path, fallback=null) {
+            try {
+                return path.split(".").reduce((acc, k) => acc && acc[k], obj) ?? fallback;
+            } catch {
+                return fallback;
+            }
+        }
+
+        function escHtml(s) {
+            return String(s)
+                .replaceAll("&", "&amp;")
+                .replaceAll("<", "&lt;")
+                .replaceAll(">", "&gt;")
+                .replaceAll('"', "&quot;")
+                .replaceAll("'", "&#039;");
+        }
+
+        function cardImgHtml(number, orientation) {
+            const n = Number(number);
+            if (!Number.isFinite(n) || n < 0 || n > 77) return "";
+            const cls = (String(orientation) === "reversed") ? "cardface reversed" : "cardface";
+            return `<div class="imgwrap"><img class="${cls}" src="/card_scan/${n}.jpg" alt="card ${n}"></div>`;
+        }
+
+        function renderCardBlock(roleZh, excerptText, number, orientation) {
+            const ex = escHtml(excerptText || "");
+            return `
+                <div class="cardbox">
+                    <div class="role">${escHtml(roleZh)}</div>
+                    <div class="excerpt">${ex}</div>
+                    ${cardImgHtml(number, orientation)}
+                </div>
+            `;
+        }
+
+        function renderTarotResult(result) {
+            if (!result) return `<div>❌ result is empty</div>`;
+            if (!result.ok) {
+                const err = result.error || "unknown error";
+                return `<div>❌ 發生錯誤：${escHtml(err)}</div>`;
+            }
+
+            const pastEx = String(safeGet(result, "excerpts.past", "") || "").trim();
+            const presentEx = String(safeGet(result, "excerpts.present", "") || "").trim();
+            const futureEx = String(safeGet(result, "excerpts.future", "") || "").trim();
+
+            const pastNum = safeGet(result, "cards.past.number", null);
+            const presNum = safeGet(result, "cards.present.number", null);
+            const futNum = safeGet(result, "cards.future.number", null);
+
+            const pastOri = safeGet(result, "cards.past.orientation", "upright");
+            const presOri = safeGet(result, "cards.present.orientation", "upright");
+            const futOri = safeGet(result, "cards.future.orientation", "upright");
+
+            const answer = String(safeGet(result, "answer", "") || "").trim();
+
+            const gridHtml = `
+                <div class="grid">
+                    ${renderCardBlock("代表過去的牌", pastEx, pastNum, pastOri)}
+                    ${renderCardBlock("代表現在的牌", presentEx, presNum, presOri)}
+                    ${renderCardBlock("代表未來的牌", futureEx, futNum, futOri)}
+                </div>
+            `;
+
+            const ansHtml = answer
+                ? `<div class="answer"><div class="role">牌義解釋</div><pre>${escHtml(answer)}</pre></div>`
+                : "";
+
+            return gridHtml + ansHtml;
+        }
+
+        async function poll(jobId) {
+            statusEl.textContent = "處理中…";
+            while (true) {
+                const r = await fetch(`/api/job/${jobId}`);
+                const j = await r.json();
+
+                if (!r.ok) {
+                    statusEl.textContent = "查詢失敗";
+                    outEl.textContent = JSON.stringify(j, null, 2);
+                    return;
+                }
+
+                if (j.status === "done") {
+                    statusEl.textContent = "完成！";
+                    outEl.innerHTML = renderTarotResult(j.result);
+                    return;
+                }
+
+                if (j.status === "running") {
+                    statusEl.textContent = "占卜中（模型推理中）…";
+                } else {
+                    const pos = j.position;         // 1-based
+                    const qlen = j.queue_len;       // waiting count
+                    const cur = j.current_job_id;   // optional
+                    if (pos !== null && pos !== undefined) {
+                        const eta = j.eta_seconds;
+                        let etaText = "";
+                        if (typeof eta === "number" && isFinite(eta)) {
+                        const sec = Math.max(Math.round(eta), 0);
+                        etaText = `，預估約 ${sec} 秒`;
+                        }
+                        statusEl.textContent = `排隊中… 你是第 ${pos} 位（等待中共 ${qlen} 件）${etaText}`;
+
+                    } else {
+                        // 可能剛好被 pop 出 queue，但 status 還沒切到 running 的瞬間
+                        statusEl.textContent = `排隊中…（等待中共 ${qlen} 件）`;
+                    }
+                }
+
+                await sleep(900);
+            }
+        }
+
+        form.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            outEl.innerHTML = "";
+            statusEl.textContent = "送出中…";
+
+            const fd = new FormData(form);
+            const payload = {
+                mode: fd.get("mode"),
+                question: fd.get("question"),
+                information: fd.get("information"),
+            };
+
+            try {
+                const r = await fetch("/api/submit", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify(payload),
+                });
+                const j = await r.json();
+
+                if (!r.ok) {
+                    statusEl.textContent = "送出失敗";
+                    outEl.textContent = JSON.stringify(j, null, 2);
+                    return;
+                }
+
+                await poll(j.job_id);
+            } catch (err) {
+                statusEl.textContent = "連線失敗（請確認手機能連到你的電腦）";
+                outEl.textContent = String(err);
+            }
+        });
+    </script>
+</body>
+</html>

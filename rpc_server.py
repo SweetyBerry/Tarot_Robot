@@ -17,6 +17,7 @@ get_model_and_tokenizer(MODEL_NAME, use_device_map=True)
 print("[WARMUP] model loaded", flush=True)
 # ========= socket helpers =========
 
+# 確保從 TCP socket 中「完整接收 n 個 bytes」，不多也不少。
 def recvall(conn: socket.socket, n: int) -> bytes:
     buf = b""
     while len(buf) < n:
@@ -26,10 +27,11 @@ def recvall(conn: socket.socket, n: int) -> bytes:
         buf += chunk
     return buf
 
-MAX_MSG_BYTES = 128 * 1024  # 64KB 足夠放你的 JSON（可自己調）
+# 4 bytes message size / msg_len bytes UTF-8 JSON payload  
+MAX_MSG_BYTES = 128 * 1024
 def recv_msg(conn: socket.socket) -> dict[str, Any]:
     raw_len = recvall(conn, 4)
-    (msg_len,) = struct.unpack("!I", raw_len)
+    (msg_len,) = struct.unpack("!I", raw_len) # 把那 4 bytes 轉成 Python int
     if msg_len <= 0 or msg_len > MAX_MSG_BYTES:
         raise ValueError(f"bad msg_len: {msg_len}")
     raw = recvall(conn, msg_len)
@@ -43,6 +45,13 @@ def send_msg(conn: socket.socket, obj: dict[str, Any]) -> None:
 
 
 # ========= client handler =========
+
+MAX_LOG_CHARS = 20
+def short(s: str, n: int = MAX_LOG_CHARS) -> str:
+    s = s.replace("\n", "\\n")
+    return s if len(s) <= n else s[:n] + "...(truncated)"
+
+
 
 def handle_client(conn: socket.socket, addr: tuple[str, int]) -> None:
     conn.settimeout(600.0)
@@ -60,7 +69,9 @@ def handle_client(conn: socket.socket, addr: tuple[str, int]) -> None:
 
         print(
             f"[REQUEST] {client_ip}:{client_port} "
-            f"mode={mode!r} qlen={len(question)} ilen={len(information)}"
+            f"mode={mode!r} "
+            f"question={short(question)!r} "
+            f"information={short(information)!r}"
         )
 
         # ---------- validation ----------
@@ -69,7 +80,7 @@ def handle_client(conn: socket.socket, addr: tuple[str, int]) -> None:
             send_msg(conn, {"ok": False, "error": "bad mode"})
             return
 
-        if len(question) < 3:
+        if len(question) < 1:
             print(f"[REJECT] question too short from {client_ip}:{client_port}")
             send_msg(conn, {"ok": False, "error": "question too short"})
             return
@@ -122,7 +133,7 @@ def handle_client(conn: socket.socket, addr: tuple[str, int]) -> None:
 def main() -> None:
     get_model_and_tokenizer(MODEL_NAME, use_device_map=True)
     print("[WARMUP] model loaded", flush=True)
-    host = "127.0.0.1"
+    host = "127.0.0.1" # Localhost
     port = 5555
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
